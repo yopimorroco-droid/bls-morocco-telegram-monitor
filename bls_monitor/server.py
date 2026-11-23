@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import html
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -26,6 +27,7 @@ from bls_monitor.models import (
 )
 from bls_monitor.monitor import MonitorService
 from bls_monitor.publish_ui import PUBLISH_HTML
+from bls_monitor.reformatter import format_redesigned_channel_post
 from bls_monitor.state import StateStore
 from bls_monitor.telegram_client import TelegramAPIError, TelegramNotifier
 
@@ -119,6 +121,7 @@ def create_app(
                 "status": "/status",
                 "availability_webhook": "/webhook/availability",
                 "notice_webhook": "/webhook/notice",
+                "telegram_webhook": "/webhook/telegram",
             },
         }
 
@@ -223,6 +226,174 @@ def create_app(
             "message_id": res.message_id,
             "dry_run": res.dry_run,
             "preview": res.rendered_text,
+        }
+
+    @app.post("/webhook/telegram")
+    async def telegram_bot_webhook(
+        request: Request,
+        x_telegram_bot_api_secret_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Receive Telegram Bot API updates to redesign and publish authorized forwards/posts."""
+        if cfg.telegram_webhook_secret:
+            if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+                x_telegram_bot_api_secret_token, cfg.telegram_webhook_secret
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid Telegram webhook secret token",
+                )
+
+        try:
+            update = await request.json()
+        except ValueError:
+            return {"ok": True, "action": "ignored_invalid_json"}
+
+        if not isinstance(update, dict):
+            return {"ok": True, "action": "ignored_non_object"}
+
+        # 1. Authorized source channel posts (bot added as Admin on SOURCE_CHANNEL_IDS)
+        channel_post = update.get("channel_post")
+        if isinstance(channel_post, dict):
+            source_chat = channel_post.get("chat") or {}
+            source_id = str(source_chat.get("id", "")).strip()
+            source_username = str(source_chat.get("username", "")).strip()
+            source_handle = f"@{source_username}" if source_username else ""
+
+            target_chat = cfg.telegram_chat_id.strip()
+            if source_id and (
+                source_id == target_chat
+                or (source_handle and source_handle.lower() == target_chat.lower())
+            ):
+                return {"ok": True, "action": "ignored_self_channel"}
+
+            allowed_sources_lower = {s.lower() for s in cfg.source_channel_ids}
+            is_allowed_source = (
+                source_id.lower() in allowed_sources_lower
+                or (bool(source_handle) and source_handle.lower() in allowed_sources_lower)
+            )
+            if not is_allowed_source:
+                return {"ok": True, "action": "ignored_unauthorized_source_channel"}
+
+            raw_text = (channel_post.get("text") or channel_post.get("caption") or "").strip()
+            if not raw_text:
+                return {"ok": True, "action": "ignored_empty_post"}
+
+            rendered, markup = format_redesigned_channel_post(
+                raw_text,
+                channel_title=cfg.channel_title,
+                channel_handle=cfg.channel_handle,
+                booking_url=cfg.booking_portal_url,
+            )
+            try:
+                res = await monitor_service.notifier.send_html_message(
+                    rendered, reply_markup=markup
+                )
+            except TelegramAPIError as exc:
+                logger.error("Failed to repost channel_post from %s: %s", source_id, exc)
+                return {"ok": False, "action": "repost_failed", "error": str(exc)}
+
+            return {
+                "ok": True,
+                "action": "reposted_channel_post",
+                "message_id": res.message_id,
+                "dry_run": res.dry_run,
+            }
+
+        # 2. Direct messages / forwards sent to the bot by an authorized admin
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return {"ok": True, "action": "ignored_update_type"}
+
+        chat = message.get("chat") or {}
+        from_user = message.get("from") or {}
+        chat_id = str(chat.get("id", "")).strip()
+        user_id = str(from_user.get("id", "")).strip()
+        raw_text = (message.get("text") or message.get("caption") or "").strip()
+
+        if not chat_id:
+            return {"ok": True, "action": "ignored_missing_chat"}
+
+        is_authorized = (
+            (bool(chat_id) and chat_id in cfg.allowed_forwarder_ids)
+            or (bool(user_id) and user_id in cfg.allowed_forwarder_ids)
+        )
+
+        # Built-in helper commands (/start, /id, /help)
+        lower_cmd = raw_text.split()[0].lower() if raw_text else ""
+        if lower_cmd in {"/start", "/id", "/help"} or lower_cmd.startswith(("/start@", "/id@", "/help@")):
+            status_line = (
+                "✅ Vous êtes autorisé à publier dans le canal."
+                if is_authorized
+                else "⚠️ Ajoutez votre ID dans <code>TELEGRAM_ADMIN_CHAT_ID</code> sur Vercel puis cliquez Redeploy."
+            )
+            reply_text = (
+                f"👋 <b>{html.escape(cfg.channel_title)}</b>\n\n"
+                f"🆔 <b>Votre ID Telegram :</b> <code>{html.escape(user_id or chat_id)}</code>\n"
+                f"📢 <b>Canal cible :</b> {html.escape(cfg.channel_handle or cfg.telegram_chat_id)}\n\n"
+                f"{status_line}\n\n"
+                "Transférez simplement un message d'alerte BLS ici pour le reformater et le publier automatiquement !"
+            )
+            try:
+                await monitor_service.notifier.send_html_message(reply_text, chat_id=chat_id)
+            except TelegramAPIError as exc:
+                logger.warning("Failed sending /id reply to %s: %s", chat_id, exc)
+            return {"ok": True, "action": "replied_command", "authorized": is_authorized}
+
+        if not is_authorized:
+            if not cfg.allowed_forwarder_ids:
+                setup_msg = (
+                    "⚠️ <b>Configuration requise</b>\n\n"
+                    f"Ajoutez <code>TELEGRAM_ADMIN_CHAT_ID={html.escape(user_id or chat_id)}</code> "
+                    "dans Vercel -> Environment Variables puis cliquez <b>Redeploy</b>."
+                )
+                try:
+                    await monitor_service.notifier.send_html_message(setup_msg, chat_id=chat_id)
+                except TelegramAPIError:
+                    pass
+                return {"ok": True, "action": "setup_required_no_admin_configured"}
+            return {"ok": True, "action": "ignored_unauthorized_sender"}
+
+        if not raw_text:
+            try:
+                await monitor_service.notifier.send_html_message(
+                    "⚠️ Ce message ne contient pas de texte à publier.", chat_id=chat_id
+                )
+            except TelegramAPIError:
+                pass
+            return {"ok": True, "action": "ignored_empty_message"}
+
+        rendered, markup = format_redesigned_channel_post(
+            raw_text,
+            channel_title=cfg.channel_title,
+            channel_handle=cfg.channel_handle,
+            booking_url=cfg.booking_portal_url,
+        )
+        try:
+            res = await monitor_service.notifier.send_html_message(rendered, reply_markup=markup)
+        except TelegramAPIError as exc:
+            logger.error("Failed publishing forwarded alert to channel: %s", exc)
+            try:
+                await monitor_service.notifier.send_html_message(
+                    f"❌ Erreur lors de la publication : {html.escape(str(exc))}",
+                    chat_id=chat_id,
+                )
+            except TelegramAPIError:
+                pass
+            return {"ok": False, "action": "publish_failed", "error": str(exc)}
+
+        try:
+            await monitor_service.notifier.send_html_message(
+                f"✅ Publié avec votre design dans <b>{html.escape(cfg.channel_handle or cfg.telegram_chat_id)}</b> !",
+                chat_id=chat_id,
+            )
+        except TelegramAPIError:
+            pass
+
+        return {
+            "ok": True,
+            "action": "published_forward",
+            "message_id": res.message_id,
+            "dry_run": res.dry_run,
         }
 
     return app

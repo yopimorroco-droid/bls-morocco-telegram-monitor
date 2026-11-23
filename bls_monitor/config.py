@@ -44,6 +44,12 @@ def _parse_csv_lower(raw: str | None) -> frozenset[str]:
     return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
 
 
+def _parse_csv_raw(raw: str | None) -> frozenset[str]:
+    if not raw or not raw.strip():
+        return frozenset()
+    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
 def _parse_centers(raw: str | None) -> frozenset[MoroccoCenter]:
     if not raw or not raw.strip():
         return frozenset(ALL_MOROCCO_CENTERS)
@@ -78,6 +84,12 @@ class Settings:
     webhook_port: int = 8080
     webhook_secret: str | None = None
 
+    telegram_webhook_secret: str | None = None
+    allowed_forwarder_ids: frozenset[str] = frozenset()
+    source_channel_ids: frozenset[str] = frozenset()
+    channel_title: str = "Alert Rendez-vous BLS Maroc"
+    channel_handle: str = "@blsmaroc2026"
+
     state_db_path: Path = Path("data/state.db")
     log_level: str = "INFO"
 
@@ -97,6 +109,11 @@ class Settings:
 
         admin_chat = (os.getenv("TELEGRAM_ADMIN_CHAT_ID") or "").strip() or None
         webhook_secret = (os.getenv("WEBHOOK_SECRET") or "").strip() or None
+        tg_webhook_secret = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip() or None
+        allowed_forwarders = _parse_csv_raw(os.getenv("ALLOWED_FORWARDER_IDS"))
+        if admin_chat:
+            allowed_forwarders = frozenset({*allowed_forwarders, admin_chat})
+        source_channels = _parse_csv_raw(os.getenv("SOURCE_CHANNEL_IDS"))
         http_json_url = (os.getenv("HTTP_JSON_URL") or "").strip() or None
         http_json_auth = (os.getenv("HTTP_JSON_AUTH_HEADER") or "").strip() or None
 
@@ -131,6 +148,11 @@ class Settings:
                 maximum=65535,
             ),
             webhook_secret=webhook_secret,
+            telegram_webhook_secret=tg_webhook_secret,
+            allowed_forwarder_ids=allowed_forwarders,
+            source_channel_ids=source_channels,
+            channel_title=(os.getenv("CHANNEL_TITLE") or "Alert Rendez-vous BLS Maroc").strip(),
+            channel_handle=(os.getenv("CHANNEL_HANDLE") or "@blsmaroc2026").strip(),
             state_db_path=Path((os.getenv("STATE_DB_PATH") or "data/state.db").strip()),
             log_level=(os.getenv("LOG_LEVEL") or "INFO").strip().upper(),
         )

@@ -190,6 +190,24 @@ class TelegramNotifier:
             thread_id=thread_id,
         )
 
+    async def send_html_message(
+        self,
+        text: str,
+        *,
+        chat_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        thread_id: int | None = None,
+    ) -> TelegramSendResult:
+        """Send a pre-formatted HTML message to the target channel or a specific chat."""
+        target = chat_id or self._settings.telegram_chat_id
+        resolved_thread = self._settings.telegram_thread_id if chat_id is None else thread_id
+        return await self._send_html(
+            chat_id=target,
+            text=text,
+            reply_markup=reply_markup,
+            thread_id=resolved_thread,
+        )
+
     async def _send_html(
         self,
         *,
