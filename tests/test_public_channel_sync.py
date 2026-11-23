@@ -94,6 +94,8 @@ async def test_sync_public_channel_deduplicates_and_redesigns() -> None:
     current_html = SAMPLE_HTML_V1
 
     def preview_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://t.me/s/blsmaroc2026":
+            return httpx.Response(200, text="<html><body></body></html>")
         assert str(request.url) == "https://t.me/s/bls_source_ma"
         return httpx.Response(200, text=current_html)
 
@@ -154,5 +156,78 @@ async def test_sync_public_channel_deduplicates_and_redesigns() -> None:
                 channel_override="@blsmaroc2026",
                 http_client=preview_client,
             )
+
+    state.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_blocks_duplicate_text_and_survives_cache_loss() -> None:
+    sent_messages: list[dict] = []
+
+    duplicate_source_html = """
+    <html><body>
+    <div class="tgme_widget_message_wrap">
+      <div class="tgme_widget_message" data-post="bls_source_ma/201">
+        <div class="tgme_widget_message_text">Casablanca Normal ouvert 2026-12-15 @promo1</div>
+      </div>
+    </div>
+    <div class="tgme_widget_message_wrap">
+      <div class="tgme_widget_message" data-post="bls_source_ma/202">
+        <div class="tgme_widget_message_text">Casablanca Normal ouvert 2026-12-15 @promo2</div>
+      </div>
+    </div>
+    </body></html>
+    """
+    target_html = "<html><body></body></html>"
+
+    def preview_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://t.me/s/blsmaroc2026":
+            return httpx.Response(200, text=target_html)
+        return httpx.Response(200, text=duplicate_source_html)
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        sent_messages.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(sent_messages)}})
+
+    settings = Settings(
+        telegram_bot_token="12345:TEST",
+        telegram_chat_id="-1004397672785",
+        source_public_channel="@bls_source_ma",
+        first_run_forward_latest=2,
+        public_sync_dedup_seconds=900,
+        channel_title="Alert Rendez-vous BLS Maroc",
+        channel_handle="@blsmaroc2026",
+        dry_run=False,
+    )
+    state = StateStore(":memory:")
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(preview_handler)) as preview_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(tg_handler)) as tg_client,
+    ):
+        notifier = TelegramNotifier(settings, http_client=tg_client)
+
+        # 1. Source posted the exact same alert twice under #201 and #202 -> only 1 sent!
+        res1 = await sync_public_channel(settings, state, notifier, http_client=preview_client)
+        assert res1.posts_forwarded == 1
+        assert res1.posts_skipped_duplicate == 1
+        assert len(sent_messages) == 1
+
+        # 2. Simulate total GitHub cache loss (fresh empty DB), while target channel already has it
+        target_html = """
+        <html><body>
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="blsmaroc2026/10">
+            <div class="tgme_widget_message_text">🚨 Alert Rendez-vous BLS Maroc 🚨<br/>Détails :<br/>Casablanca Normal ouvert 2026-12-15</div>
+          </div>
+        </div>
+        </body></html>
+        """
+        fresh_state = StateStore(":memory:")
+        res2 = await sync_public_channel(settings, fresh_state, notifier, http_client=preview_client)
+        assert res2.posts_forwarded == 0
+        assert res2.posts_skipped_duplicate == 2
+        assert len(sent_messages) == 1
+        fresh_state.close()
 
     state.close()

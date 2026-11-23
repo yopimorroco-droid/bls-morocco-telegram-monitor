@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -12,7 +13,7 @@ from urllib.parse import urlparse
 import httpx
 
 from bls_monitor.config import Settings
-from bls_monitor.reformatter import format_redesigned_channel_post
+from bls_monitor.reformatter import clean_forwarded_text, format_redesigned_channel_post
 from bls_monitor.state import StateStore
 from bls_monitor.telegram_client import TelegramAPIError, TelegramNotifier
 
@@ -38,9 +39,50 @@ class PublicSyncSummary:
     channel: str
     posts_found: int = 0
     posts_forwarded: int = 0
+    posts_skipped_duplicate: int = 0
     last_post_id: int | None = None
     first_run: bool = False
     errors: list[str] = field(default_factory=list)
+
+
+def _normalize_for_dedup(text: str) -> str:
+    """Normalize text for duplicate comparison (whitespace/case/handle-insensitive)."""
+    cleaned = clean_forwarded_text(text)
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _content_hash(normalized_text: str) -> str:
+    return hashlib.sha256(normalized_text.encode("utf-8")).hexdigest()
+
+
+async def _fetch_recent_target_texts(
+    client: httpx.AsyncClient,
+    channel_handle: str,
+    *,
+    limit: int = 8,
+) -> list[str]:
+    """Best-effort fetch of recent normalized posts already live on the public target channel."""
+    raw = channel_handle.strip()
+    if not raw:
+        return []
+    try:
+        target_username = normalize_public_channel(raw)
+    except ValueError:
+        return []
+
+    try:
+        resp = await client.get(f"https://t.me/s/{target_username}")
+    except httpx.HTTPError:
+        return []
+    if resp.status_code != 200:
+        return []
+
+    target_posts = parse_public_channel_html(resp.text)
+    return [
+        re.sub(r"\s+", " ", p.text).strip().lower()
+        for p in target_posts[-limit:]
+        if p.text.strip()
+    ]
 
 
 def normalize_public_channel(raw: str) -> str:
@@ -233,20 +275,23 @@ async def sync_public_channel(
         response = await client.get(preview_url)
     except httpx.HTTPError as exc:
         summary.errors.append(f"Network error fetching {preview_url}: {exc}")
-        return summary
-    finally:
         if owns_client:
             await client.aclose()
+        return summary
 
     if response.status_code in {403, 429, 503}:
         summary.errors.append(
             f"Telegram public preview returned HTTP {response.status_code}; backing off cleanly."
         )
+        if owns_client:
+            await client.aclose()
         return summary
     if response.status_code >= 400:
         summary.errors.append(
             f"Could not read public channel '@{username}' (HTTP {response.status_code})."
         )
+        if owns_client:
+            await client.aclose()
         return summary
 
     posts = parse_public_channel_html(response.text)
@@ -255,6 +300,8 @@ async def sync_public_channel(
         summary.errors.append(
             f"No public posts found at {preview_url}. Confirm '@{username}' is a public channel with web preview enabled."
         )
+        if owns_client:
+            await client.aclose()
         return summary
 
     highest_id = posts[-1].post_id
@@ -266,6 +313,8 @@ async def sync_public_channel(
         if settings.first_run_forward_latest <= 0:
             state.set_public_channel_cursor(username, highest_id)
             summary.last_post_id = highest_id
+            if owns_client:
+                await client.aclose()
             return summary
         to_forward = text_posts[-settings.first_run_forward_latest :]
     else:
@@ -276,9 +325,35 @@ async def sync_public_channel(
         if highest_id > (last_seen or 0):
             state.set_public_channel_cursor(username, highest_id)
             summary.last_post_id = highest_id
+        if owns_client:
+            await client.aclose()
         return summary
 
+    # Layer 3 duplicate shield: inspect recent posts already live on target public channel
+    recent_target_texts = await _fetch_recent_target_texts(client, settings.channel_handle)
+    if owns_client:
+        await client.aclose()
+
+    seen_in_this_batch: set[str] = set()
     for post in to_forward:
+        norm_text = _normalize_for_dedup(post.text)
+        post_hash = _content_hash(norm_text)
+
+        is_dup_in_batch = post_hash in seen_in_this_batch
+        is_dup_in_sqlite = state.was_hash_forwarded_recently(
+            post_hash, window_seconds=settings.public_sync_dedup_seconds
+        )
+        is_dup_on_target = bool(norm_text) and any(
+            norm_text in target_body for target_body in recent_target_texts
+        )
+
+        if is_dup_in_batch or is_dup_in_sqlite or is_dup_on_target:
+            logger.info("Skipping duplicate post %s/%s", username, post.post_id)
+            state.set_public_channel_cursor(username, post.post_id)
+            summary.last_post_id = post.post_id
+            summary.posts_skipped_duplicate += 1
+            continue
+
         rendered, markup = format_redesigned_channel_post(
             post.text,
             channel_title=settings.channel_title,
@@ -293,6 +368,8 @@ async def sync_public_channel(
             summary.errors.append(str(exc))
             break
 
+        seen_in_this_batch.add(post_hash)
+        state.record_forwarded_hash(post_hash, username)
         state.set_public_channel_cursor(username, post.post_id)
         summary.last_post_id = post.post_id
         summary.posts_forwarded += 1

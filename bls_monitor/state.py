@@ -97,13 +97,69 @@ class StateStore:
                     last_post_id INTEGER NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS forwarded_post_hashes (
+                    content_hash TEXT PRIMARY KEY,
+                    channel_username TEXT NOT NULL,
+                    forwarded_at TEXT NOT NULL
+                );
                 """
             )
             self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
+            if self._db_path != ":memory:":
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except sqlite3.Error:
+                    pass
             self._conn.close()
+
+    def was_hash_forwarded_recently(
+        self,
+        content_hash: str,
+        *,
+        window_seconds: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return True if an identical normalized message was forwarded within window_seconds."""
+        if window_seconds <= 0:
+            return False
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT forwarded_at FROM forwarded_post_hashes WHERE content_hash = ?",
+                (content_hash,),
+            ).fetchone()
+        if row is None:
+            return False
+        prev_time = _parse_iso_utc(row["forwarded_at"])
+        if prev_time is None:
+            return False
+        return (current - prev_time).total_seconds() < window_seconds
+
+    def record_forwarded_hash(
+        self,
+        content_hash: str,
+        channel_username: str,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Record a forwarded post hash to prevent duplicate reposts."""
+        ts = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO forwarded_post_hashes (content_hash, channel_username, forwarded_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(content_hash) DO UPDATE SET
+                    channel_username = excluded.channel_username,
+                    forwarded_at = excluded.forwarded_at
+                """,
+                (content_hash, channel_username.strip().lower(), ts),
+            )
+            self._conn.commit()
 
     def get_public_channel_cursor(self, channel_username: str) -> int | None:
         """Return the highest processed post ID for a public Telegram channel, or None."""

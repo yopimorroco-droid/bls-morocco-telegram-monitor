@@ -245,6 +245,7 @@ async def _cmd_sync_channel(settings: Settings, channel: str | None, max_posts: 
                 "channel": summary.channel,
                 "posts_found": summary.posts_found,
                 "posts_forwarded": summary.posts_forwarded,
+                "posts_skipped_duplicate": summary.posts_skipped_duplicate,
                 "last_post_id": summary.last_post_id,
                 "first_run": summary.first_run,
                 "errors": summary.errors,
