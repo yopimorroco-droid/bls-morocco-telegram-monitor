@@ -1,0 +1,64 @@
+name: BLS Morocco Scheduled Check
+
+on:
+  schedule:
+    # Runs every 10 minutes automatically in GitHub's cloud (even when your PC is off).
+    # On a private repo (~15s per run), 10-minute intervals stay well within GitHub's 2,000 free min/month.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print alerts to workflow logs instead of sending to Telegram"
+        type: boolean
+        default: false
+
+concurrency:
+  group: bls-monitor-scheduled-check
+  cancel-in-progress: false
+
+jobs:
+  check-slots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install bls-monitor
+        run: pip install .
+
+      - name: Restore deduplication state
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: bls-state-${{ github.run_id }}
+          restore-keys: |
+            bls-state-
+
+      - name: Run availability check
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
+          HTTP_JSON_URL: ${{ secrets.HTTP_JSON_URL }}
+          HTTP_JSON_AUTH_HEADER: ${{ secrets.HTTP_JSON_AUTH_HEADER }}
+          CHECKER_MODE: ${{ vars.CHECKER_MODE || 'http_json' }}
+          ENABLED_CENTERS: ${{ vars.ENABLED_CENTERS || 'Casablanca,Rabat,Tangier,Tetouan,Nador,Agadir' }}
+          COOLDOWN_SECONDS: ${{ vars.COOLDOWN_SECONDS || '300' }}
+          STATE_DB_PATH: data/state.db
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || vars.DRY_RUN || 'false' }}
+        run: python -m bls_monitor check-once
+
+      - name: Save deduplication state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: bls-state-${{ github.run_id }}

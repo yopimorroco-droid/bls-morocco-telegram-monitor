@@ -1,0 +1,34 @@
+# Fly.io configuration for always-on 24/7 hosting
+# Replace `app` with your own globally unique Fly app name before running `fly deploy`.
+app = "bls-morocco-telegram-monitor"
+primary_region = "mad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  WEBHOOK_HOST = "0.0.0.0"
+  WEBHOOK_PORT = "8080"
+  STATE_DB_PATH = "/app/data/state.db"
+  DRY_RUN = "false"
+  CHECKER_MODE = "none"
+  ENABLED_CENTERS = "Casablanca,Rabat,Tangier,Tetouan,Nador,Agadir"
+  COOLDOWN_SECONDS = "300"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[mounts]]
+  source = "bls_monitor_data"
+  destination = "/app/data"

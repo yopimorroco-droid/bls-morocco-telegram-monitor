@@ -1,0 +1,28 @@
+# Free-tier Render Blueprint ($0/month, no credit card required).
+# Note: Render Free web services spin down after 15 minutes of inactivity and wake automatically
+# on incoming HTTP webhook requests; storage in /tmp is ephemeral across restarts.
+services:
+  - type: web
+    name: bls-morocco-telegram-monitor
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: TELEGRAM_ADMIN_CHAT_ID
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: DRY_RUN
+        value: "false"
+      - key: CHECKER_MODE
+        value: "none"
+      - key: ENABLED_CENTERS
+        value: "Casablanca,Rabat,Tangier,Tetouan,Nador,Agadir"
+      - key: COOLDOWN_SECONDS
+        value: "300"
+      - key: STATE_DB_PATH
+        value: "/tmp/state.db"

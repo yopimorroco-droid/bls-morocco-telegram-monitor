@@ -1,0 +1,207 @@
+"""FastAPI HTTP webhook and status server for BLS Morocco Telegram Monitor."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from pydantic import BaseModel, Field
+
+from bls_monitor import __version__
+from bls_monitor.checkers import build_checker
+from bls_monitor.config import Settings
+from bls_monitor.models import (
+    AlertDecision,
+    AlertKind,
+    AvailabilitySnapshot,
+    MoroccoCenter,
+    OperationalNotice,
+)
+from bls_monitor.monitor import MonitorService
+from bls_monitor.state import StateStore
+from bls_monitor.telegram_client import TelegramAPIError, TelegramNotifier
+
+logger = logging.getLogger(__name__)
+
+
+class BatchAvailabilityPayload(BaseModel):
+    """Batch webhook request body containing multiple availability snapshots."""
+
+    items: list[AvailabilitySnapshot] = Field(min_length=1, max_length=200)
+
+
+def _verify_webhook_secret(
+    expected_secret: str | None,
+    x_webhook_secret: str | None,
+    authorization: str | None,
+) -> None:
+    if not expected_secret:
+        return
+
+    provided = x_webhook_secret
+    if not provided and authorization and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+
+    if not provided or not hmac.compare_digest(provided, expected_secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing webhook secret",
+        )
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    service: MonitorService | None = None,
+    enable_background_poller: bool = True,
+) -> FastAPI:
+    """Build and wire the FastAPI webhook application."""
+    cfg = settings or Settings.from_env()
+    owns_service = service is None
+
+    if service is None:
+        state = StateStore(cfg.state_db_path)
+        notifier = TelegramNotifier(cfg)
+        checker = build_checker(cfg)
+        monitor_service = MonitorService(cfg, state, notifier, checker)
+    else:
+        monitor_service = service
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        stop_event = asyncio.Event()
+        poller_task: asyncio.Task[None] | None = None
+        if enable_background_poller and monitor_service.checker is not None:
+            poller_task = asyncio.create_task(monitor_service.poll_loop(stop_event))
+        try:
+            yield
+        finally:
+            stop_event.set()
+            if poller_task is not None:
+                poller_task.cancel()
+                try:
+                    await poller_task
+                except asyncio.CancelledError:
+                    pass
+            if owns_service:
+                await monitor_service.aclose()
+
+    app = FastAPI(
+        title="BLS Morocco Telegram Appointment Monitor",
+        version=__version__,
+        lifespan=lifespan,
+    )
+    app.state.monitor = monitor_service
+
+    def require_secret(
+        x_webhook_secret: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> None:
+        _verify_webhook_secret(cfg.webhook_secret, x_webhook_secret, authorization)
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": __version__,
+            "dry_run": cfg.dry_run,
+            "checker_mode": cfg.checker_mode,
+            "enabled_centers": sorted(c.value for c in cfg.enabled_centers),
+        }
+
+    @app.get("/status")
+    async def get_status(
+        recent_alerts: int = Query(default=20, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return {
+            "enabled_centers": sorted(c.value for c in cfg.enabled_centers),
+            "streams": monitor_service.state.list_streams(),
+            "recent_alerts": monitor_service.state.list_recent_alerts(limit=recent_alerts),
+        }
+
+    @app.post("/webhook/availability", dependencies=[Depends(require_secret)])
+    async def ingest_availability(
+        payload: AvailabilitySnapshot | BatchAvailabilityPayload,
+    ) -> dict[str, Any]:
+        snapshots = payload.items if isinstance(payload, BatchAvailabilityPayload) else [payload]
+        results = await monitor_service.process_batch(snapshots)
+        notified_count = sum(1 for r in results if r.notified)
+        error_count = sum(1 for r in results if r.error)
+        return {
+            "processed": len(results),
+            "notified": notified_count,
+            "errors": error_count,
+            "results": [asdict(r) for r in results],
+        }
+
+    @app.post("/webhook/notice", dependencies=[Depends(require_secret)])
+    async def ingest_notice(notice: OperationalNotice) -> dict[str, Any]:
+        try:
+            res = await monitor_service.send_notice(notice)
+        except TelegramAPIError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Telegram delivery failed: {exc}",
+            ) from exc
+        return {
+            "ok": res.ok,
+            "chat_id": res.chat_id,
+            "message_id": res.message_id,
+            "dry_run": res.dry_run,
+        }
+
+    @app.post("/webhook/test", dependencies=[Depends(require_secret)])
+    async def send_test_alert(
+        center: str = Query(default="Casablanca"),
+    ) -> dict[str, Any]:
+        try:
+            parsed_center = MoroccoCenter.parse(center)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        now = datetime.now(timezone.utc)
+        sample_dates = [
+            (now + timedelta(days=5)).date().isoformat(),
+            (now + timedelta(days=7)).date().isoformat(),
+        ]
+        sample = AvailabilitySnapshot(
+            center=parsed_center,
+            visa_type="Schengen",
+            visa_subtype="Tourism",
+            category="Normal",
+            available=True,
+            available_dates=sample_dates,
+            slot_count=4,
+            source="test_endpoint",
+            note="Sample alert generated via /webhook/test",
+            checked_at=now,
+        )
+        decision = AlertDecision(
+            should_notify=True,
+            reason="manual_test",
+            kind=AlertKind.SLOTS_OPENED,
+            new_dates=sample_dates,
+            snapshot=sample,
+        )
+        try:
+            res = await monitor_service.notifier.send_availability_alert(decision)
+        except TelegramAPIError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Telegram delivery failed: {exc}",
+            ) from exc
+        return {
+            "ok": res.ok,
+            "chat_id": res.chat_id,
+            "message_id": res.message_id,
+            "dry_run": res.dry_run,
+            "preview": res.rendered_text,
+        }
+
+    return app

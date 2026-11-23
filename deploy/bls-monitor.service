@@ -1,0 +1,34 @@
+# Systemd service unit for running 24/7 on an Ubuntu/Debian Linux VPS (without Docker).
+#
+# Install steps on your VPS:
+#   1. Clone/copy this project to /opt/bls-morocco-telegram-monitor
+#   2. Create venv & install:
+#        cd /opt/bls-morocco-telegram-monitor
+#        python3 -m venv .venv && .venv/bin/pip install .
+#   3. Create /opt/bls-morocco-telegram-monitor/.env with your bot token & chat ID
+#   4. Copy this file:
+#        sudo cp deploy/bls-monitor.service /etc/systemd/system/bls-monitor.service
+#   5. Enable & start:
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now bls-monitor
+#   6. Check logs:
+#        sudo journalctl -u bls-monitor -f
+
+[Unit]
+Description=BLS Morocco Telegram Appointment Alert Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/bls-morocco-telegram-monitor
+EnvironmentFile=/opt/bls-morocco-telegram-monitor/.env
+ExecStart=/opt/bls-morocco-telegram-monitor/.venv/bin/python -m bls_monitor serve
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

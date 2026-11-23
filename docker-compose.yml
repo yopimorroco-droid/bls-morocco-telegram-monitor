@@ -1,0 +1,16 @@
+services:
+  bls-monitor:
+    build: .
+    container_name: bls-morocco-telegram-monitor
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      WEBHOOK_HOST: "0.0.0.0"
+      WEBHOOK_PORT: "8080"
+      STATE_DB_PATH: "/app/data/state.db"
+    ports:
+      # Bind to localhost by default; put behind Caddy/Nginx with HTTPS, or change to "8080:8080" if exposing directly
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/app/data
