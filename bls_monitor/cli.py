@@ -92,8 +92,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_cmd.add_argument(
         "--max-posts",
         type=int,
-        default=5,
-        help="Maximum new posts to forward per run (default: 5).",
+        default=15,
+        help="Maximum new posts to forward per run (default: 15).",
     )
     sync_cmd.add_argument("--dry-run", action="store_true", help="Force DRY_RUN=true.")
 

@@ -89,7 +89,7 @@ class Settings:
     source_channel_ids: frozenset[str] = frozenset()
     source_public_channel: str | None = None
     first_run_forward_latest: int = 1
-    public_sync_dedup_seconds: int = 900
+    public_sync_dedup_seconds: int = 30
     channel_title: str = "Alert Rendez-vous BLS Maroc"
     channel_handle: str = "@blsmaroc2026"
 
@@ -160,7 +160,7 @@ class Settings:
                 os.getenv("FIRST_RUN_FORWARD_LATEST"), 1, minimum=0, maximum=10
             ),
             public_sync_dedup_seconds=_parse_int(
-                os.getenv("PUBLIC_SYNC_DEDUP_SECONDS"), 900, minimum=0
+                os.getenv("PUBLIC_SYNC_DEDUP_SECONDS"), 30, minimum=0
             ),
             channel_title=(os.getenv("CHANNEL_TITLE") or "Alert Rendez-vous BLS Maroc").strip(),
             channel_handle=(os.getenv("CHANNEL_HANDLE") or "@blsmaroc2026").strip(),

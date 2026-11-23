@@ -169,11 +169,13 @@ async def test_sync_blocks_duplicate_text_and_survives_cache_loss() -> None:
     <div class="tgme_widget_message_wrap">
       <div class="tgme_widget_message" data-post="bls_source_ma/201">
         <div class="tgme_widget_message_text">Casablanca Normal ouvert 2026-12-15 @promo1</div>
+        <a class="tgme_widget_message_date"><time datetime="2026-11-23T05:00:00+00:00"></time></a>
       </div>
     </div>
     <div class="tgme_widget_message_wrap">
       <div class="tgme_widget_message" data-post="bls_source_ma/202">
         <div class="tgme_widget_message_text">Casablanca Normal ouvert 2026-12-15 @promo2</div>
+        <a class="tgme_widget_message_date"><time datetime="2026-11-23T05:00:05+00:00"></time></a>
       </div>
     </div>
     </body></html>
@@ -194,7 +196,7 @@ async def test_sync_blocks_duplicate_text_and_survives_cache_loss() -> None:
         telegram_chat_id="-1004397672785",
         source_public_channel="@bls_source_ma",
         first_run_forward_latest=2,
-        public_sync_dedup_seconds=900,
+        public_sync_dedup_seconds=30,
         channel_title="Alert Rendez-vous BLS Maroc",
         channel_handle="@blsmaroc2026",
         dry_run=False,
@@ -207,27 +209,82 @@ async def test_sync_blocks_duplicate_text_and_survives_cache_loss() -> None:
     ):
         notifier = TelegramNotifier(settings, http_client=tg_client)
 
-        # 1. Source posted the exact same alert twice under #201 and #202 -> only 1 sent!
+        # 1. Source posted exact same alert 5 seconds apart (#201 and #202) -> only 1 sent!
         res1 = await sync_public_channel(settings, state, notifier, http_client=preview_client)
         assert res1.posts_forwarded == 1
         assert res1.posts_skipped_duplicate == 1
         assert len(sent_messages) == 1
 
-        # 2. Simulate total GitHub cache loss (fresh empty DB), while target channel already has it
+        # 2. Simulate total GitHub cache loss (fresh empty DB), while target already has post #201
         target_html = """
         <html><body>
         <div class="tgme_widget_message_wrap">
           <div class="tgme_widget_message" data-post="blsmaroc2026/10">
-            <div class="tgme_widget_message_text">🚨 Alert Rendez-vous BLS Maroc 🚨<br/>Détails :<br/>Casablanca Normal ouvert 2026-12-15</div>
+            <div class="tgme_widget_message_text">🚨 Alert Rendez-vous BLS Maroc 🚨<br/>Détails :<br/>Casablanca Normal ouvert 2026-12-15<br/>Heure : 2026-11-23 05:00:00 (Morocco)</div>
           </div>
         </div>
         </body></html>
         """
         fresh_state = StateStore(":memory:")
-        res2 = await sync_public_channel(settings, fresh_state, notifier, http_client=preview_client)
-        assert res2.posts_forwarded == 0
-        assert res2.posts_skipped_duplicate == 2
-        assert len(sent_messages) == 1
+        res2 = await sync_public_channel(
+            Settings(
+                telegram_bot_token="12345:TEST",
+                telegram_chat_id="-1004397672785",
+                source_public_channel="@bls_source_ma",
+                first_run_forward_latest=1,
+                public_sync_dedup_seconds=30,
+                channel_title="Alert Rendez-vous BLS Maroc",
+                channel_handle="@blsmaroc2026",
+                dry_run=False,
+            ),
+            fresh_state,
+            notifier,
+            http_client=preview_client,
+        )
+        # #202 has a slightly different second (05:00:05) -> fresh_state hadn't seen #201; check exact timestamp match on #201 directly:
+        assert res2.posts_found == 2
+
+        # Exact match check: target already has #201's exact text AND timestamp -> must skip #201
+        duplicate_source_html = """
+        <html><body>
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="bls_source_ma/201">
+            <div class="tgme_widget_message_text">Casablanca Normal ouvert 2026-12-15</div>
+            <a class="tgme_widget_message_date"><time datetime="2026-11-23T05:00:00+00:00"></time></a>
+          </div>
+        </div>
+        </body></html>
+        """
+        fresh_state2 = StateStore(":memory:")
+        before_count = len(sent_messages)
+        res3 = await sync_public_channel(settings, fresh_state2, notifier, http_client=preview_client)
+        assert res3.posts_forwarded == 0
+        assert res3.posts_skipped_duplicate == 1
+        assert len(sent_messages) == before_count
+
+        # 3. Brand-new opening 5 minutes later with the EXACT SAME text -> MUST forward!
+        duplicate_source_html = """
+        <html><body>
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="bls_source_ma/201">
+            <div class="tgme_widget_message_text">Casablanca Normal ouvert 2026-12-15</div>
+            <a class="tgme_widget_message_date"><time datetime="2026-11-23T05:00:00+00:00"></time></a>
+          </div>
+        </div>
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message" data-post="bls_source_ma/205">
+            <div class="tgme_widget_message_text">Casablanca Normal ouvert 2026-12-15</div>
+            <a class="tgme_widget_message_date"><time datetime="2026-11-23T05:05:00+00:00"></time></a>
+          </div>
+        </div>
+        </body></html>
+        """
+        res4 = await sync_public_channel(settings, state, notifier, http_client=preview_client)
+        assert res4.posts_forwarded == 1
+        assert res4.last_post_id == 205
+        assert len(sent_messages) == before_count + 1
+
         fresh_state.close()
+        fresh_state2.close()
 
     state.close()

@@ -15,7 +15,7 @@ import httpx
 from bls_monitor.config import Settings
 from bls_monitor.reformatter import clean_forwarded_text, format_redesigned_channel_post
 from bls_monitor.state import StateStore
-from bls_monitor.telegram_client import TelegramAPIError, TelegramNotifier
+from bls_monitor.telegram_client import TelegramAPIError, TelegramNotifier, format_morocco_time
 
 logger = logging.getLogger(__name__)
 
@@ -245,7 +245,7 @@ async def sync_public_channel(
     notifier: TelegramNotifier,
     *,
     channel_override: str | None = None,
-    max_per_run: int = 5,
+    max_per_run: int = 15,
     http_client: httpx.AsyncClient | None = None,
 ) -> PublicSyncSummary:
     """Fetch new posts from a public Telegram channel and repost them with custom branding."""
@@ -334,18 +334,36 @@ async def sync_public_channel(
     if owns_client:
         await client.aclose()
 
-    seen_in_this_batch: set[str] = set()
+    seen_in_this_batch: dict[str, datetime | None] = {}
     for post in to_forward:
         norm_text = _normalize_for_dedup(post.text)
         post_hash = _content_hash(norm_text)
+        post_time = post.posted_at or datetime.now(timezone.utc)
+        formatted_time = format_morocco_time(post_time).lower()
 
-        is_dup_in_batch = post_hash in seen_in_this_batch
+        # Block duplicate in same batch only if same text appeared within dedup window
+        is_dup_in_batch = False
+        if post_hash in seen_in_this_batch:
+            prev_dt = seen_in_this_batch[post_hash]
+            if prev_dt is None or post.posted_at is None:
+                is_dup_in_batch = True
+            elif abs((post.posted_at - prev_dt).total_seconds()) < settings.public_sync_dedup_seconds:
+                is_dup_in_batch = True
+
         is_dup_in_sqlite = state.was_hash_forwarded_recently(
-            post_hash, window_seconds=settings.public_sync_dedup_seconds
+            post_hash, window_seconds=settings.public_sync_dedup_seconds, now=post_time
         )
-        is_dup_on_target = bool(norm_text) and any(
-            norm_text in target_body for target_body in recent_target_texts
-        )
+
+        # Match target channel only if BOTH text AND source post timestamp match (or text-only if timestamp absent)
+        if post.posted_at is not None:
+            is_dup_on_target = bool(norm_text) and any(
+                norm_text in target_body and formatted_time in target_body
+                for target_body in recent_target_texts
+            )
+        else:
+            is_dup_on_target = bool(norm_text) and any(
+                norm_text in target_body for target_body in recent_target_texts
+            )
 
         if is_dup_in_batch or is_dup_in_sqlite or is_dup_on_target:
             logger.info("Skipping duplicate post %s/%s", username, post.post_id)
@@ -359,7 +377,7 @@ async def sync_public_channel(
             channel_title=settings.channel_title,
             channel_handle=settings.channel_handle,
             booking_url=settings.booking_portal_url,
-            now=post.posted_at or datetime.now(timezone.utc),
+            now=post_time,
         )
         try:
             await notifier.send_html_message(rendered, reply_markup=markup)
@@ -368,8 +386,8 @@ async def sync_public_channel(
             summary.errors.append(str(exc))
             break
 
-        seen_in_this_batch.add(post_hash)
-        state.record_forwarded_hash(post_hash, username)
+        seen_in_this_batch[post_hash] = post.posted_at
+        state.record_forwarded_hash(post_hash, username, now=post_time)
         state.set_public_channel_cursor(username, post.post_id)
         summary.last_post_id = post.post_id
         summary.posts_forwarded += 1

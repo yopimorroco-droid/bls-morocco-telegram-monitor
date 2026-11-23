@@ -233,7 +233,7 @@ def create_app(
     @app.post("/webhook/sync-channel", dependencies=[Depends(require_secret)])
     async def trigger_public_channel_sync(
         channel: str | None = Query(default=None),
-        max_posts: int = Query(default=5, ge=1, le=20),
+        max_posts: int = Query(default=15, ge=1, le=30),
     ) -> dict[str, Any]:
         try:
             summary = await sync_public_channel(
