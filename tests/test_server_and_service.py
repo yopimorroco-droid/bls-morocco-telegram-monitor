@@ -30,7 +30,11 @@ async def test_webhook_auth_ingestion_dedup_and_status() -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Health check is public
+        # 1. Root & health checks are public
+        root = await client.get("/")
+        assert root.status_code == 200
+        assert root.json()["status"] == "ok"
+
         health = await client.get("/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
@@ -125,3 +129,20 @@ async def test_webhook_auth_ingestion_dedup_and_status() -> None:
         assert len(status_data["recent_alerts"]) == 2
 
     await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vercel_entrypoint_serves_health(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("STATE_DB_PATH", str(tmp_path / "vercel_state.db"))
+
+    import importlib
+    import api.index as vercel_entry
+
+    vercel_entry = importlib.reload(vercel_entry)
+    transport = httpx.ASGITransport(app=vercel_entry.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.get("/health")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ok"
+    await vercel_entry.app.state.monitor.aclose()
