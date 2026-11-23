@@ -2,9 +2,10 @@ name: BLS Morocco Scheduled Check
 
 on:
   schedule:
-    # Runs every 10 minutes automatically in GitHub's cloud (even when your PC is off).
-    # On a private repo (~15s per run), 10-minute intervals stay well within GitHub's 2,000 free min/month.
-    - cron: "*/10 * * * *"
+    # Runs automatically in GitHub's cloud every 5 minutes (even when your PC is off).
+    # Tip: On a Public GitHub repo, GitHub Actions is 100% unlimited free (Secrets stay hidden).
+    # On a Private repo (2,000 free min/month), change this to "*/25 * * * *" to stay within the free quota.
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -42,19 +43,30 @@ jobs:
           restore-keys: |
             bls-state-
 
-      - name: Run availability check
+      - name: Run sync or availability check
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
           HTTP_JSON_URL: ${{ secrets.HTTP_JSON_URL }}
           HTTP_JSON_AUTH_HEADER: ${{ secrets.HTTP_JSON_AUTH_HEADER }}
+          SOURCE_PUBLIC_CHANNEL: ${{ vars.SOURCE_PUBLIC_CHANNEL || secrets.SOURCE_PUBLIC_CHANNEL }}
+          FIRST_RUN_FORWARD_LATEST: ${{ vars.FIRST_RUN_FORWARD_LATEST || '1' }}
+          CHANNEL_TITLE: ${{ vars.CHANNEL_TITLE || 'Alert Rendez-vous BLS Maroc' }}
+          CHANNEL_HANDLE: ${{ vars.CHANNEL_HANDLE || '@blsmaroc2026' }}
           CHECKER_MODE: ${{ vars.CHECKER_MODE || 'http_json' }}
           ENABLED_CENTERS: ${{ vars.ENABLED_CENTERS || 'Casablanca,Rabat,Tangier,Tetouan,Nador,Agadir' }}
           COOLDOWN_SECONDS: ${{ vars.COOLDOWN_SECONDS || '300' }}
           STATE_DB_PATH: data/state.db
           DRY_RUN: ${{ inputs.dry_run == true && 'true' || vars.DRY_RUN || 'false' }}
-        run: python -m bls_monitor check-once
+        run: |
+          if [ -n "$SOURCE_PUBLIC_CHANNEL" ]; then
+            echo "Syncing public Telegram channel: $SOURCE_PUBLIC_CHANNEL"
+            python -m bls_monitor sync-channel
+          else
+            echo "Running checker mode: $CHECKER_MODE"
+            python -m bls_monitor check-once
+          fi
 
       - name: Save deduplication state
         if: always()

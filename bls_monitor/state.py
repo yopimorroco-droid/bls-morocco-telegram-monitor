@@ -91,6 +91,12 @@ class StateStore:
                     telegram_message_id TEXT,
                     dry_run INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS public_channel_cursor (
+                    channel_username TEXT PRIMARY KEY,
+                    last_post_id INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._conn.commit()
@@ -98,6 +104,39 @@ class StateStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def get_public_channel_cursor(self, channel_username: str) -> int | None:
+        """Return the highest processed post ID for a public Telegram channel, or None."""
+        key = channel_username.strip().lower()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_post_id FROM public_channel_cursor WHERE channel_username = ?",
+                (key,),
+            ).fetchone()
+        return int(row["last_post_id"]) if row is not None else None
+
+    def set_public_channel_cursor(
+        self,
+        channel_username: str,
+        last_post_id: int,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Persist the latest processed post ID for a public Telegram channel."""
+        key = channel_username.strip().lower()
+        ts = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO public_channel_cursor (channel_username, last_post_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel_username) DO UPDATE SET
+                    last_post_id = excluded.last_post_id,
+                    updated_at = excluded.updated_at
+                """,
+                (key, int(last_post_id), ts),
+            )
+            self._conn.commit()
 
     def get_stream(self, stream_key: str) -> StoredStreamState | None:
         with self._lock:

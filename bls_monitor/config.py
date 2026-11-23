@@ -87,6 +87,8 @@ class Settings:
     telegram_webhook_secret: str | None = None
     allowed_forwarder_ids: frozenset[str] = frozenset()
     source_channel_ids: frozenset[str] = frozenset()
+    source_public_channel: str | None = None
+    first_run_forward_latest: int = 1
     channel_title: str = "Alert Rendez-vous BLS Maroc"
     channel_handle: str = "@blsmaroc2026"
 
@@ -114,6 +116,7 @@ class Settings:
         if admin_chat:
             allowed_forwarders = frozenset({*allowed_forwarders, admin_chat})
         source_channels = _parse_csv_raw(os.getenv("SOURCE_CHANNEL_IDS"))
+        source_public_channel = (os.getenv("SOURCE_PUBLIC_CHANNEL") or "").strip() or None
         http_json_url = (os.getenv("HTTP_JSON_URL") or "").strip() or None
         http_json_auth = (os.getenv("HTTP_JSON_AUTH_HEADER") or "").strip() or None
 
@@ -151,6 +154,10 @@ class Settings:
             telegram_webhook_secret=tg_webhook_secret,
             allowed_forwarder_ids=allowed_forwarders,
             source_channel_ids=source_channels,
+            source_public_channel=source_public_channel,
+            first_run_forward_latest=_parse_int(
+                os.getenv("FIRST_RUN_FORWARD_LATEST"), 1, minimum=0, maximum=10
+            ),
             channel_title=(os.getenv("CHANNEL_TITLE") or "Alert Rendez-vous BLS Maroc").strip(),
             channel_handle=(os.getenv("CHANNEL_HANDLE") or "@blsmaroc2026").strip(),
             state_db_path=Path((os.getenv("STATE_DB_PATH") or "data/state.db").strip()),

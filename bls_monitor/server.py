@@ -26,6 +26,7 @@ from bls_monitor.models import (
     OperationalNotice,
 )
 from bls_monitor.monitor import MonitorService
+from bls_monitor.public_channel_sync import sync_public_channel
 from bls_monitor.publish_ui import PUBLISH_HTML
 from bls_monitor.reformatter import format_redesigned_channel_post
 from bls_monitor.state import StateStore
@@ -122,6 +123,7 @@ def create_app(
                 "availability_webhook": "/webhook/availability",
                 "notice_webhook": "/webhook/notice",
                 "telegram_webhook": "/webhook/telegram",
+                "sync_channel": "/webhook/sync-channel",
             },
         }
 
@@ -227,6 +229,23 @@ def create_app(
             "dry_run": res.dry_run,
             "preview": res.rendered_text,
         }
+
+    @app.post("/webhook/sync-channel", dependencies=[Depends(require_secret)])
+    async def trigger_public_channel_sync(
+        channel: str | None = Query(default=None),
+        max_posts: int = Query(default=5, ge=1, le=20),
+    ) -> dict[str, Any]:
+        try:
+            summary = await sync_public_channel(
+                cfg,
+                monitor_service.state,
+                monitor_service.notifier,
+                channel_override=channel,
+                max_per_run=max_posts,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return asdict(summary)
 
     @app.post("/webhook/telegram")
     async def telegram_bot_webhook(

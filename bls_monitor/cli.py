@@ -16,6 +16,7 @@ from bls_monitor.checkers import build_checker
 from bls_monitor.config import CheckerMode, Settings
 from bls_monitor.models import AlertDecision, AlertKind, AvailabilitySnapshot, MoroccoCenter
 from bls_monitor.monitor import MonitorService
+from bls_monitor.public_channel_sync import sync_public_channel
 from bls_monitor.server import create_app
 from bls_monitor.state import StateStore
 from bls_monitor.telegram_client import TelegramAPIError, TelegramNotifier
@@ -78,6 +79,23 @@ def _build_parser() -> argparse.ArgumentParser:
     push_cmd.add_argument("--slot-count", type=int, default=None, help="Optional open slot count.")
     push_cmd.add_argument("--note", default=None, help="Optional extra note for the alert.")
     push_cmd.add_argument("--dry-run", action="store_true", help="Force DRY_RUN=true.")
+
+    sync_cmd = sub.add_parser(
+        "sync-channel",
+        help="Check a public Telegram channel (t.me/s/<username>) and forward new posts with custom branding.",
+    )
+    sync_cmd.add_argument(
+        "--channel",
+        default=None,
+        help="Public channel @username or t.me/username link (overrides SOURCE_PUBLIC_CHANNEL).",
+    )
+    sync_cmd.add_argument(
+        "--max-posts",
+        type=int,
+        default=5,
+        help="Maximum new posts to forward per run (default: 5).",
+    )
+    sync_cmd.add_argument("--dry-run", action="store_true", help="Force DRY_RUN=true.")
 
     return parser
 
@@ -206,6 +224,37 @@ async def _cmd_push_slot(settings: Settings, args: argparse.Namespace) -> int:
     return 0 if not result.error else 1
 
 
+async def _cmd_sync_channel(settings: Settings, channel: str | None, max_posts: int) -> int:
+    state = StateStore(settings.state_db_path)
+    notifier = TelegramNotifier(settings)
+    try:
+        summary = await sync_public_channel(
+            settings,
+            state,
+            notifier,
+            channel_override=channel,
+            max_per_run=max(1, max_posts),
+        )
+    finally:
+        await notifier.aclose()
+        state.close()
+
+    print(
+        json.dumps(
+            {
+                "channel": summary.channel,
+                "posts_found": summary.posts_found,
+                "posts_forwarded": summary.posts_forwarded,
+                "last_post_id": summary.last_post_id,
+                "first_run": summary.first_run,
+                "errors": summary.errors,
+            },
+            indent=2,
+        )
+    )
+    return 0 if not summary.errors else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -234,6 +283,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_cmd_check_once(settings))
         if args.command == "push-slot":
             return asyncio.run(_cmd_push_slot(settings, args))
+        if args.command == "sync-channel":
+            return asyncio.run(_cmd_sync_channel(settings, args.channel, args.max_posts))
     except (ValueError, TelegramAPIError) as exc:
         logging.getLogger(__name__).error("%s", exc)
         return 1
