@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from bls_monitor import __version__
@@ -24,6 +25,7 @@ from bls_monitor.models import (
     OperationalNotice,
 )
 from bls_monitor.monitor import MonitorService
+from bls_monitor.publish_ui import PUBLISH_HTML
 from bls_monitor.state import StateStore
 from bls_monitor.telegram_client import TelegramAPIError, TelegramNotifier
 
@@ -112,12 +114,17 @@ def create_app(
             "status": "ok",
             "version": __version__,
             "endpoints": {
+                "publish_ui": "/publish",
                 "health": "/health",
                 "status": "/status",
                 "availability_webhook": "/webhook/availability",
                 "notice_webhook": "/webhook/notice",
             },
         }
+
+    @app.get("/publish", response_class=HTMLResponse)
+    async def publish_page() -> HTMLResponse:
+        return HTMLResponse(content=PUBLISH_HTML)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

@@ -30,10 +30,14 @@ async def test_webhook_auth_ingestion_dedup_and_status() -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Root & health checks are public
+        # 1. Root, publish UI & health checks are public
         root = await client.get("/")
         assert root.status_code == 200
         assert root.json()["status"] == "ok"
+
+        publish_ui = await client.get("/publish")
+        assert publish_ui.status_code == 200
+        assert "BLS Morocco" in publish_ui.text
 
         health = await client.get("/health")
         assert health.status_code == 200
