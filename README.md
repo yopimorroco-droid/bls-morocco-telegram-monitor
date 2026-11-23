@@ -1,3 +1,13 @@
+---
+title: BLS Morocco Telegram Monitor
+emoji: 🔔
+colorFrom: blue
+colorTo: green
+sdk: docker
+app_port: 8080
+pinned: false
+---
+
 # BLS Morocco Telegram Appointment Alert Monitor
 
 A standalone Python service that sends formatted BLS Spain Morocco visa appointment alerts to a Telegram channel or supergroup (such as `-1004293946837`), backed by:

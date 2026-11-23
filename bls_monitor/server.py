@@ -105,6 +105,20 @@ def create_app(
     ) -> None:
         _verify_webhook_secret(cfg.webhook_secret, x_webhook_secret, authorization)
 
+    @app.get("/")
+    async def root() -> dict[str, Any]:
+        return {
+            "service": "bls-morocco-telegram-monitor",
+            "status": "ok",
+            "version": __version__,
+            "endpoints": {
+                "health": "/health",
+                "status": "/status",
+                "availability_webhook": "/webhook/availability",
+                "notice_webhook": "/webhook/notice",
+            },
+        }
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         return {

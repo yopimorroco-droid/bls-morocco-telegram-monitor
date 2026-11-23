@@ -7,8 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Create non-root user and persistent data directory
-RUN useradd --create-home --shell /bin/bash appuser && \
+# Create non-root user (UID 1000 for Hugging Face Spaces compatibility) and persistent data directory
+RUN useradd --create-home --uid 1000 --shell /bin/bash appuser && \
     mkdir -p /app/data && \
     chown -R appuser:appuser /app
 
